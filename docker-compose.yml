@@ -1,0 +1,203 @@
+# =============================================================================
+# DistriMind - full production-style Docker Compose stack.
+#
+#   cp .env.example .env      # fill in secrets / API keys
+#   docker compose up -d --build
+#
+# Services: backend API, Celery worker + beat, Streamlit, Next.js, PostgreSQL,
+# Qdrant, Redis, Prometheus and Grafana. Langfuse Cloud is external by design.
+# =============================================================================
+name: distrimind
+
+x-backend-env: &backend-env
+  # Internal service networking always wins over host-oriented .env values.
+  DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-distrimind}:${POSTGRES_PASSWORD:-distrimind}@postgres:5432/${POSTGRES_DB:-distrimind}
+  REDIS_URL: redis://redis:6379/0
+  CELERY_BROKER_URL: redis://redis:6379/1
+  CELERY_RESULT_BACKEND: redis://redis:6379/2
+  QDRANT_URL: http://qdrant:6333
+  CORS_ORIGINS: http://localhost:3000,http://localhost:8501,http://localhost:8000
+  DOCUMENTS_PATH: /app/documents
+  FASTEMBED_CACHE_PATH: /app/.fastembed_cache
+
+x-backend-base: &backend-base
+  build:
+    context: ./backend
+  image: distrimind/backend:local
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    <<: *backend-env
+  restart: unless-stopped
+
+x-backend-volumes: &backend-volumes
+  - fastembed_cache:/app/.fastembed_cache
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-distrimind}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-distrimind}
+      POSTGRES_DB: ${POSTGRES_DB:-distrimind}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-distrimind} -d ${POSTGRES_DB:-distrimind}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  qdrant:
+    image: qdrant/qdrant:v1.12.5
+    ports:
+      - "${QDRANT_HTTP_PORT:-6333}:6333"
+      - "${QDRANT_GRPC_PORT:-6334}:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/6333' || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    restart: unless-stopped
+
+  backend:
+    <<: *backend-base
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers"]
+    environment:
+      <<: *backend-env
+      RUN_MIGRATIONS: "true"
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    volumes: *backend-volumes
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+
+  worker:
+    <<: *backend-base
+    command: ["celery", "-A", "app.workers.celery_app.celery_app", "worker", "--loglevel=INFO", "--queues=distrimind", "--concurrency=2", "--max-tasks-per-child=200"]
+    volumes: *backend-volumes
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+
+  beat:
+    <<: *backend-base
+    command: ["celery", "-A", "app.workers.celery_app.celery_app", "beat", "--loglevel=INFO", "--schedule=/tmp/celerybeat-schedule"]
+    depends_on:
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+
+  streamlit:
+    build:
+      context: ./frontend/streamlit
+    image: distrimind/streamlit:local
+    environment:
+      DISTRIMIND_API_URL: http://backend:8000/api/v1
+    ports:
+      - "${STREAMLIT_PORT:-8501}:8501"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ./frontend/web
+      args:
+        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8000/api/v1}
+    image: distrimind/web:local
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=15d"
+      - "--web.enable-lifecycle"
+    ports:
+      - "${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./infrastructure/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infrastructure/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_data:/prometheus
+    depends_on:
+      backend:
+        condition: service_started
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.3.1
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_SERVER_ROOT_URL: ${GRAFANA_ROOT_URL:-http://localhost:3001}
+    ports:
+      - "${GRAFANA_PORT:-3001}:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./infrastructure/grafana/provisioning:/etc/grafana/provisioning:ro
+    depends_on:
+      prometheus:
+        condition: service_started
+    restart: unless-stopped
+
+  # One-shot synthetic data loader:
+  #   docker compose --profile seed run --rm seed
+  seed:
+    <<: *backend-base
+    command: ["python", "-m", "scripts.seed"]
+    environment:
+      <<: *backend-env
+    profiles: ["seed"]
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: "no"
+
+volumes:
+  postgres_data:
+  redis_data:
+  qdrant_data:
+  prometheus_data:
+  grafana_data:
+  fastembed_cache:
